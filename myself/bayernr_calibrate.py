@@ -199,10 +199,7 @@ def fit_slope(path, frames, pixels, black_level, scale):
 
     if len(x_values) < 2:
         raise ValueError(f"{path}: fewer than two brightness bins have over 100 samples")
-    x = np.array(x_values)
-    y = np.array(y_values)
-    centered = x - x.mean()
-    return float(np.dot(centered, y) / np.dot(centered, centered))
+    return float(np.polyfit(x_values, y_values, 1)[0])
 
 
 def black_power(path, frames, width, height, black_level, scale):
@@ -246,49 +243,13 @@ def calibrate(width, height, bit_depth, black_level, datasets, coarse=False):
 
 
 def fit_polynomial(iso, values, degree):
-    """Reproduce the DLL's float32 normal equations and row elimination."""
-    x, y = np.asarray(iso, dtype=np.float32), np.asarray(values, dtype=np.float32)
-    x2 = x * x
-    powers = [np.ones_like(x), x, x2]
-    if degree == 2:
-        powers.extend((x * x2, x2 * x2))
-
-    moments = [np.cumsum(power, dtype=np.float32)[-1] for power in powers]
-    size = degree + 1
-    matrix = np.empty((size, size + 1), dtype=np.float32)
-    for i in range(size):
-        for j in range(size):
-            matrix[i, j] = moments[2 * degree - i - j]
-        matrix[i, -1] = np.cumsum(y * powers[degree - i], dtype=np.float32)[-1]
-
-    def scale_row(row):
-        absolute = np.abs(row)
-        factor = np.float32(float(absolute.max() + absolute.min()) * 5e-6)
-        if not np.isfinite(factor) or factor == 0:
-            raise ValueError("ISO fit produced a singular polynomial")
-        row /= factor
-
-    for row in matrix:
-        scale_row(row)
-
-    for pivot in range(size - 1, 0, -1):
-        source = matrix[pivot]
-        for row in matrix[:pivot]:
-            row[:] = row * source[pivot] - source * row[pivot]
-            row[pivot] = 0
-            scale_row(row)
-
-    for pivot in range(size - 1):
-        source = matrix[pivot]
-        for row in matrix[pivot + 1:]:
-            row[:] = row * source[pivot] - source * row[pivot]
-            row[pivot] = 0
-            scale_row(row)
-
-    diagonal = np.diag(matrix)
-    if np.any(diagonal == 0):
+    """Fit polynomial coefficients in descending degree order."""
+    x = np.asarray(iso, dtype=np.float64)
+    y = np.asarray(values, dtype=np.float64)
+    coefficients, _, rank, _, _ = np.polyfit(x, y, degree, full=True)
+    if rank < degree + 1:
         raise ValueError("ISO fit produced a singular polynomial")
-    return (matrix[:, -1] / diagonal).astype(float).tolist()
+    return coefficients.tolist()
 
 
 def fit_iso_equations(rows):
