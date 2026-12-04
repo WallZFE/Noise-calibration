@@ -3,21 +3,23 @@
 
 Run: python bayernr_calibrate.py [data_dir]
 
-By default, the script reads the data folder beside this file:
-  data/light/*.raw
-  data/dark/*.raw
-  data/black/*.raw
+By default, read calibration/data/<ISO>ISO/ in the project root.
+Each ISO folder has numbered light, dark and black RAW files. When there
+are multiple black captures, use 0_black_*.raw.
 Each RAW name contains dimensions, bit depth, Bayer pattern, and ISO,
-for example capture_1920x1080_12bits_BGGR_iso100.raw.
+for example 0_light_3840x2160_12bits_BGGR_iso100.raw.
 
 Use headerless, unpacked little-endian uint16 samples with no row padding.
-Frame counts come from RAW file sizes. Set BLACK_LEVEL below to the
-calibrated value in RAW digital numbers for the current dataset.
+Frame counts come from RAW file sizes. Set BLACK_LEVEL in input RAW DN.
+12-bit inputs are X8B PWL RAW. Exclude pixel positions that exceed 2176 in
+any frame. Use the HiSilicon curve to expand the remaining pixels and the
+black level, then scale from the linear 16-bit range to 10-bit.
 ROI.txt files may accompany the light and dark captures. This calculation
 uses full frames.
 
 The script writes nr_kb.csv and nr_equations.json in data_dir.
-Coarse extrapolation is enabled by default to reproduce PQ Tools curves.
+When needed, the script extrapolates from the highest ISO to reach
+COARSE_ISO_ROWS rows.
 
 Binary locations (RVAs relative to each module's image base):
   PQISPCalib.dll +0x29bd0 is the Calibrate handler; +0x2c390 prepares inputs;
@@ -43,11 +45,16 @@ import re
 import numpy as np
 
 
-BLACK_LEVEL = 272
-MAX_ISO_ROWS = 16
+BLACK_LEVEL = 16
+COARSE_ISO_ROWS = 16
 ISO_SPLIT = 6400
 MAX_FIT_ISO = 204800
 BIN_CENTERS = np.arange(3, 803, 10, dtype=np.float64)
+HISI_X8B_PWL12_LINEAR16_MAX = 2176
+HISI_X8B_PWL12 = (0, 512, 640, 896, 1408, 1664, 2176, 2304, 2560, 3072, 4096)
+HISI_X8B_LINEAR20 = (
+    0, 2047, 4095, 8191, 16383, 32767, 65535, 131071, 262143, 524287, 1048575
+)
 
 
 @dataclass(frozen=True)
@@ -92,24 +99,50 @@ def parse_raw_name(path):
 
 
 def read_data_directory(directory):
-    by_kind = {}
+    iso_folders = {}
+    for folder in directory.iterdir():
+        match = re.fullmatch(r"(\d+)ISO", folder.name, re.IGNORECASE)
+        if not match or not folder.is_dir():
+            continue
+        iso = int(match[1])
+        if iso in iso_folders:
+            raise ValueError(f"{directory}: multiple folders for ISO {iso}")
+        iso_folders[iso] = folder
+
+    if len(iso_folders) < 2:
+        raise ValueError(f"{directory}: expected at least 2 <ISO>ISO subdirectories")
+
+    datasets = []
     raw_format = None
-    for kind in ("light", "dark", "black"):
-        folder = directory / kind
+    for folder_iso, folder in sorted(iso_folders.items()):
+        paths = [
+            path for path in folder.iterdir()
+            if path.suffix.lower() == ".raw" and path.is_file()
+        ]
         sequences = {}
-        for path in sorted(folder.glob("*")):
-            if path.suffix.lower() != ".raw" or not path.is_file():
+        for kind in ("light", "dark", "black"):
+            matches = [
+                path for path in paths
+                if re.match(rf"\d+_{kind}_", path.name, re.IGNORECASE)
+            ]
+            if kind == "black" and len(matches) > 1:
+                matches = [path for path in matches if path.name.lower().startswith("0_black_")]
+            if not matches:
+                if kind != "dark":
+                    raise ValueError(f"{folder}: no matching {kind} RAW files")
                 continue
+            if len(matches) > 1:
+                raise ValueError(f"{folder}: multiple {kind} RAW files for ISO {folder_iso}")
+            path = matches[0]
 
             # 根据文件名得到RAW格式
             file_format, iso = parse_raw_name(path)
+            if iso != folder_iso:
+                raise ValueError(f"{path}: filename ISO {iso} differs from folder ISO {folder_iso}")
             if raw_format is None:
                 raw_format = file_format
             if file_format != raw_format:
                 raise ValueError(f"{path}: RAW format {file_format} differs from {raw_format}")
-            if iso in sequences:
-                raise ValueError(f"{folder}: multiple RAW files for ISO {iso}")
-            
             # 得到一帧raw图所占的字节数
             frame_bytes = file_format.width * file_format.height * 2
             frames, leftover = divmod(path.stat().st_size, frame_bytes)
@@ -117,23 +150,14 @@ def read_data_directory(directory):
                 raise ValueError(f"{path}: file size must be a multiple of {frame_bytes} bytes per frame")
             if kind != "black" and not 2 <= frames <= 500:
                 raise ValueError(f"{path}: expected 2 to 500 frames, found {frames}")
-            
-            sequences[iso] = RawSequence(path, frames)
-        if kind != "dark" and not sequences:
-            raise ValueError(f"{folder}: no RAW files found")
-        by_kind[kind] = sequences
 
-    if not 2 <= len(by_kind["light"]) <= MAX_ISO_ROWS:
-        raise ValueError(f"{directory / 'light'}: expected 2 to 16 ISO datasets")
+            sequences[kind] = RawSequence(path, frames)
+        datasets.append(Dataset(
+            folder_iso, sequences["light"], sequences.get("dark"), sequences["black"].path
+        ))
+
     if type(BLACK_LEVEL) is not int or not 0 <= BLACK_LEVEL < 2**raw_format.bit_depth:
-        raise ValueError("BLACK_LEVEL must be an integer within the RAW bit depth")
-
-    datasets = []
-    for iso, light in sorted(by_kind["light"].items()):
-        black = by_kind["black"].get(iso)
-        if black is None:
-            raise ValueError(f"{directory / 'black'}: missing the RAW file for ISO {iso}")
-        datasets.append(Dataset(iso, light, by_kind["dark"].get(iso), black.path))
+        raise ValueError("Black level must be an integer within the RAW bit depth")
     return raw_format.width, raw_format.height, raw_format.bit_depth, BLACK_LEVEL, datasets
 
 
@@ -148,17 +172,36 @@ def raw_frames(path, frames, pixels):
     return np.memmap(path, mode="r", dtype="<u2", shape=(frames, pixels))
 
 
-def normalize(pixels, black_level, scale):
-    return (pixels.astype(np.float32) - black_level) * np.float32(scale)
+def normalize(pixels, black_level, scale, depwl_lut=None):
+    if depwl_lut is not None:
+        try:
+            pixels = depwl_lut[pixels]
+        except IndexError as error:
+            raise ValueError("RAW sample exceeds the 12-bit input code range") from error
+    return (pixels.astype(np.float32, copy=False) - black_level) * np.float32(scale)
 
 
-def fit_slope(path, frames, pixels, black_level, scale):
+def unsaturated_positions(path, raw, max_raw):
+    if max_raw is None:
+        return None
+    valid = raw.max(axis=0) <= max_raw
+    if valid.all():
+        return None
+    positions = np.flatnonzero(valid)
+    if positions.size == 0:
+        raise ValueError(f"{path}: no pixel positions stay at or below RAW code {max_raw}")
+    return positions
+
+
+def fit_slope(path, frames, pixels, black_level, scale, depwl_lut=None, *, max_raw=None):
     """Fit y = m*x + c to the DLL's populated brightness bins."""
     raw = raw_frames(path, frames, pixels)
+    positions = unsaturated_positions(path, raw, max_raw)
 
-    mean = np.zeros(pixels, dtype=np.float32)
+    mean = np.zeros(pixels if positions is None else positions.size, dtype=np.float32)
     for frame in raw:
-        mean += normalize(frame, black_level, scale)
+        samples = frame if positions is None else frame[positions]
+        mean += normalize(samples, black_level, scale, depwl_lut)
     mean /= np.float32(frames)
 
     bin_count = len(BIN_CENTERS)
@@ -176,13 +219,15 @@ def fit_slope(path, frames, pixels, black_level, scale):
     selected = np.abs(mean - centers) <= 2
     bins = bins[selected]
     centers = centers[selected]
+    if positions is not None:
+        selected = positions[selected]
 
     # 统计各桶保留的像素位置数，空桶记为 0。
     counts = np.bincount(bins, minlength=bin_count)
 
     squared_errors = np.empty((bin_count, frames), dtype=np.float64)
     for index, frame in enumerate(raw):
-        residual = normalize(frame[selected], black_level, scale) - centers
+        residual = normalize(frame[selected], black_level, scale, depwl_lut) - centers
         squared_errors[:, index] = np.bincount(bins, weights=residual * residual, minlength=bin_count)
 
     # The DLL zeros the frame accumulators once. An accepted bin divides
@@ -202,17 +247,31 @@ def fit_slope(path, frames, pixels, black_level, scale):
     return float(np.polyfit(x_values, y_values, 1)[0])
 
 
-def black_power(path, frames, width, height, black_level, scale):
+def black_power(path, frames, width, height, black_level, scale, depwl_lut=None, *, max_raw=None):
     """Mean squared deviation from the supplied black level (no recentering)."""
     raw = raw_frames(path, frames, width * height)
+    positions = unsaturated_positions(path, raw, max_raw)
+    pixels = width * height if positions is None else positions.size
     power = 0.0
     for frame in raw:
-        normalized = normalize(frame, black_level, scale)
-        power += np.square(normalized).sum(dtype=np.float64) / width / height
+        samples = frame if positions is None else frame[positions]
+        normalized = normalize(samples, black_level, scale, depwl_lut)
+        power += np.square(normalized).sum(dtype=np.float64) / pixels
     return float(power / frames)
 
 
-def calibrate(width, height, bit_depth, black_level, datasets, coarse=False):
+def calibrate(width, height, bit_depth, black_level, datasets):
+    depwl_lut = None
+    max_raw = None
+    if bit_depth == 12:
+        depwl_lut = np.interp(
+            np.arange(1 << bit_depth), HISI_X8B_PWL12, HISI_X8B_LINEAR20
+        ).astype(np.float32)
+        black_level = depwl_lut[black_level]
+        # 海思曲线上 PWL12 的 2176 对应线性 DN 65535。
+        max_raw = HISI_X8B_PWL12_LINEAR16_MAX
+        bit_depth = 16
+
     scale = 2.0 ** (10 - bit_depth)
     rows = []
     for dataset in datasets:
@@ -221,23 +280,29 @@ def calibrate(width, height, bit_depth, black_level, datasets, coarse=False):
         frames = min(bright.frames, dark.frames)
 
         # 求亮帧的斜率k
-        bright_slope = fit_slope(bright.path, frames, width * height, black_level, scale)
-        
+        bright_slope = fit_slope(
+            bright.path, frames, width * height, black_level, scale, depwl_lut, max_raw=max_raw
+        )
+
         dark_slope = bright_slope
         if dark.path != bright.path:
             # 求暗帧的斜率k
-            dark_slope = fit_slope(dark.path, frames, width * height, black_level, scale)
+            dark_slope = fit_slope(
+                dark.path, frames, width * height, black_level, scale, depwl_lut, max_raw=max_raw
+            )
 
         # 求平均斜率k，并从10bit映射到8bit
         k = (0.3 * bright_slope + 0.7 * dark_slope) / 4.0
 
         # 求截距b，并从10bit映射到8bit，除于16.0
-        b = black_power(dataset.black, frames, width, height, black_level, scale) / 16.0
+        b = black_power(
+            dataset.black, frames, width, height, black_level, scale, depwl_lut, max_raw=max_raw
+        ) / 16.0
         rows.append((dataset.iso, k, b))
 
-    if coarse:
+    if len(rows) < COARSE_ISO_ROWS:
         iso, k, b = rows[-1]
-        for step in range(1, MAX_ISO_ROWS - len(rows) + 1):
+        for step in range(1, COARSE_ISO_ROWS - len(rows) + 1):
             rows.append((iso * 2**step, k * 2**step, b * 4**step))
     return rows
 
@@ -259,10 +324,7 @@ def fit_iso_equations(rows):
     segments = {}
     for name, segment in (("low", low or high), ("high", high or low)):
         if len(segment) < 3:
-            raise ValueError(
-                f"the {name} ISO fit needs at least 3 distinct points for B. "
-                "Use --coarse if the extrapolated ISO points are needed."
-            )
+            raise ValueError(f"the {name} ISO fit needs at least 3 distinct points for B")
         iso, k, b = zip(*segment)
         segments[name] = {
             "fit_iso": iso,
@@ -274,17 +336,16 @@ def fit_iso_equations(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("data_dir", type=Path, nargs="?", default=Path(__file__).resolve().parent / "data/2210", help="directory containing light, dark and black (default: data beside this script)",)
-    parser.add_argument("--coarse", action=argparse.BooleanOptionalAction, default=True, help="extend the last ISO to 16 rows for curve fitting",)
+    parser.add_argument("data_dir", type=Path, nargs="?", default=Path(__file__).resolve().parents[3] / "calibration" / "data", help="directory containing <ISO>ISO subdirectories (default: calibration/data in the project root)")
     args = parser.parse_args()
 
     try:
         input_data = read_data_directory(args.data_dir)
 
         # 得到每个iso下的k，b值
-        rows = calibrate(*input_data, coarse=args.coarse)
+        rows = calibrate(*input_data)
 
-        # 得到ISO-K一次方程，ISO-B两元一次方程
+        # 分段拟合 K 关于 ISO 的一次式和 B 关于 ISO 的二次式
         model = fit_iso_equations(rows)
 
         csv_path = args.data_dir / "nr_kb.csv"
