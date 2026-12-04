@@ -1,36 +1,30 @@
 #!/usr/bin/env python3
-"""PQ Tools V1.3.11 BayerNR RAW-to-K/B calculation. Requires NumPy.
+"""按 PQ Tools V1.3.11 的 BayerNR 方法标定 K/B，需要 NumPy。
 
-Run: python bayernr_calibrate.py [data_dir]
+运行方式为 python bayernr_calibrate.py [data_dir]。
+默认读取项目的 calibration/data/<数字>ISO/，每档包含带编号的 light、dark、black 文件。
+有多份黑帧时读取 0_black_*.raw。文件名需包含分辨率、位深、Bayer 排列和 ISO，
+例如 0_light_3840x2160_12bits_BGGR_iso100.raw。
+RAW 使用无文件头、无行填充的解包小端 uint16，帧数由文件大小确定。
 
-By default, read calibration/data/<ISO>ISO/ in the project root.
-Each ISO folder has numbered light, dark and black RAW files. When there
-are multiple black captures, use 0_black_*.raw.
-Each RAW name contains dimensions, bit depth, Bayer pattern, and ISO,
-for example 0_light_3840x2160_12bits_BGGR_iso100.raw.
+X8B 输入为 PWL12。同一像素位置只要有一帧码值超过 2176，就剔除该位置的所有样本。
+这个门限对应海思 DePWL 后的线性值 65535。用同一条海思曲线解压保留的像素
+和输入 RAW 域的 BLACK_LEVEL，再扣除解压后的黑电平。其他位深的线性 RAW
+统一换算到 16 bit DN。
+在扣黑后的线性 16 bit 域做全图亮度分桶，桶中心为 192、832、…、50752，
+间距为 640 DN，筛选容差为 ±128 DN。
 
-Use headerless, unpacked little-endian uint16 samples with no row padding.
-Frame counts come from RAW file sizes. Set BLACK_LEVEL in input RAW DN.
-12-bit inputs are X8B PWL RAW. Exclude pixel positions that exceed 2176 in
-any frame. Use the HiSilicon curve to expand the remaining pixels and the
-black level, then scale from the linear 16-bit range to 10-bit.
-ROI.txt files may accompany the light and dark captures. This calculation
-uses full frames.
+K 按亮场 0.3、暗场 0.7 加权，B 取黑帧相对固定黑电平的均方偏差。
+nr_kb.csv 和 nr_equations.json 都保存线性 16 bit 域的系数。
+令 x 为扣黑后的 16 bit 信号，噪声方差 = K × x + B，K 的单位为 DN，B 为 DN²。
+采集的 ISO 档位不足 COARSE_ISO_ROWS 时，从最高一档外推补齐。
 
-The script writes nr_kb.csv and nr_equations.json in data_dir.
-When needed, the script extrapolates from the highest ISO to reach
-COARSE_ISO_ROWS rows.
-
-Binary locations (RVAs relative to each module's image base):
-  PQISPCalib.dll +0x29bd0 is the Calibrate handler; +0x2c390 prepares inputs;
-  +0x2caae calls libNRCalib.dll!NrCalibMainCall2Raw_wrap.
-  libNRCalib.dll +0x2480 combines the coefficients, +0x1cd0 fits a
-  slope from full-frame RAW pixels, and +0x2330 measures black-frame power.
-  +0x2a22 selects the ISO ranges and +0x1b70 fits their polynomials.
-  The plugin checks the color chart ROIs and forwards them, but this
-  DLL path does not use the ROI coordinates in its K/B calculations.
-
-每个iso下得到的k,b值是在8bit
+原工具的二进制位置以下列模块的映像基址为起点。
+PQISPCalib.dll 的 +0x29bd0 处理 Calibrate，+0x2c390 准备输入，
++0x2caae 调用 libNRCalib.dll!NrCalibMainCall2Raw_wrap。
+libNRCalib.dll 的 +0x2480 合并系数，+0x1cd0 用全图 RAW 拟合斜率，
++0x2330 测量黑帧均方偏差，+0x2a22 选择 ISO 拟合区间，+0x1b70 拟合多项式。
+插件检查并传递色卡 ROI，这条 DLL 路径按全图计算 K/B。
 """
 
 from __future__ import annotations
@@ -49,7 +43,9 @@ BLACK_LEVEL = 16
 COARSE_ISO_ROWS = 16
 ISO_SPLIT = 6400
 MAX_FIT_ISO = 204800
-BIN_CENTERS = np.arange(3, 803, 10, dtype=np.float64)
+BIN_STEP = 640
+BIN_TOLERANCE = 128
+BIN_CENTERS = 192 + np.arange(80, dtype=np.float64) * BIN_STEP
 HISI_X8B_PWL12_LINEAR16_MAX = 2176
 HISI_X8B_PWL12 = (0, 512, 640, 896, 1408, 1664, 2176, 2304, 2560, 3072, 4096)
 HISI_X8B_LINEAR20 = (
@@ -206,8 +202,8 @@ def fit_slope(path, frames, pixels, black_level, scale, depwl_lut=None, *, max_r
 
     bin_count = len(BIN_CENTERS)
 
-    # 按每 10 个码值计算候选桶编号，例如 [0, 10) 对应 0，[10, 20) 对应 1。
-    candidate = np.floor(mean / 10).astype(np.int32)
+    # 按线性 16 bit 域的桶间距计算候选桶编号。
+    candidate = np.floor(mean / BIN_STEP).astype(np.int32)
 
     # 将候选桶编号限制在 0 到 bin_count - 1，保证查找桶中心时索引有效。
     bins = np.clip(candidate, 0, bin_count - 1)
@@ -215,8 +211,8 @@ def fit_slope(path, frames, pixels, black_level, scale, depwl_lut=None, *, max_r
     # 按桶编号查出每个像素位置对应的桶中心亮度。
     centers = BIN_CENTERS[bins]
 
-    # 保留平均亮度与对应桶中心的距离不超过 2 的像素位置。
-    selected = np.abs(mean - centers) <= 2
+    # 保留平均亮度落在桶中心容差内的像素位置。
+    selected = np.abs(mean - centers) <= BIN_TOLERANCE
     bins = bins[selected]
     centers = centers[selected]
     if positions is not None:
@@ -264,15 +260,13 @@ def calibrate(width, height, bit_depth, black_level, datasets):
     depwl_lut = None
     max_raw = None
     if bit_depth == 12:
-        depwl_lut = np.interp(
-            np.arange(1 << bit_depth), HISI_X8B_PWL12, HISI_X8B_LINEAR20
-        ).astype(np.float32)
+        depwl_lut = np.interp(np.arange(1 << bit_depth), HISI_X8B_PWL12, HISI_X8B_LINEAR20).astype(np.float32)
         black_level = depwl_lut[black_level]
         # 海思曲线上 PWL12 的 2176 对应线性 DN 65535。
         max_raw = HISI_X8B_PWL12_LINEAR16_MAX
         bit_depth = 16
 
-    scale = 2.0 ** (10 - bit_depth)
+    scale = 2.0 ** (16 - bit_depth)
     rows = []
     for dataset in datasets:
         bright = dataset.bright
@@ -291,13 +285,11 @@ def calibrate(width, height, bit_depth, black_level, datasets):
                 dark.path, frames, width * height, black_level, scale, depwl_lut, max_raw=max_raw
             )
 
-        # 求平均斜率k，并从10bit映射到8bit
-        k = (0.3 * bright_slope + 0.7 * dark_slope) / 4.0
+        # 在 16 bit 域合并亮帧和暗帧的斜率。
+        k = 0.3 * bright_slope + 0.7 * dark_slope
 
-        # 求截距b，并从10bit映射到8bit，除于16.0
-        b = black_power(
-            dataset.black, frames, width, height, black_level, scale, depwl_lut, max_raw=max_raw
-        ) / 16.0
+        # 用黑帧相对黑电平的均方偏差作为 16 bit 域的截距。
+        b = black_power(dataset.black, frames, width, height, black_level, scale, depwl_lut, max_raw=max_raw)
         rows.append((dataset.iso, k, b))
 
     if len(rows) < COARSE_ISO_ROWS:
